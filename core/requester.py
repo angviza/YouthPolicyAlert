@@ -14,6 +14,7 @@ v2 相比 v1 的关键改进：
 5. 【单轮内缓存】同一 URL 在一轮运行中只真正请求一次。
 """
 import re
+import ssl
 import time
 import random
 import logging
@@ -53,6 +54,15 @@ _META_CHARSET_RE = re.compile(
 # 不值得重试的状态码：重试也不会变，白白浪费时间和对方服务器资源
 NON_RETRYABLE_STATUS = {400, 401, 404, 405, 410, 451}
 
+# 部分政务站（如 hrss.sz.gov.cn）的 ECDHE 临时公钥不符合 OpenSSL 3 的严格校验，
+# 握手会报 BAD_ECPOINT。这些站点通常同时支持 RSA 密钥交换，改用 RSA 套件即可绕开。
+# TLS 1.3 强制使用 ECDHE，因此兼容客户端最高只协商到 TLS 1.2。
+RSA_KEX_CIPHERS = (
+    "AES128-GCM-SHA256:AES256-GCM-SHA384:"
+    "AES128-SHA256:AES256-SHA256:AES128-SHA:AES256-SHA"
+)
+BAD_ECPOINT_MARKERS = ("BAD_ECPOINT", "BAD ECPOINT")
+
 
 class RequestBlocked(Exception):
     """明确被目标站点拒绝（403/412 等），与网络故障区分开，便于健康报告归因"""
@@ -81,6 +91,7 @@ class BaseRequester:
         self.max_delay = max_delay
         self.verify_ssl = verify_ssl
         self.enable_warmup = enable_warmup
+        self.proxy = proxy
 
         self._ua = random.choice(USER_AGENTS)
         client_kwargs: Dict[str, Any] = {
@@ -103,6 +114,11 @@ class BaseRequester:
         # 单轮运行内的响应缓存，避免重复请求同一 URL
         self._text_cache: Dict[str, str] = {}
         self._cache_lock = threading.Lock()
+
+        # BAD_ECPOINT 兼容客户端，首次遇到问题站点时惰性创建
+        self._rsa_client: Optional[httpx.Client] = None
+        self._rsa_client_lock = threading.Lock()
+        self._rsa_kex_domains: Set[str] = set()
 
     # ------------------------------------------------------------------
     # 域名级限速
@@ -250,7 +266,8 @@ class BaseRequester:
                 req_headers.update(headers)
 
             try:
-                response = self.client.get(url, headers=req_headers)
+                client = self._get_rsa_client() if domain in self._rsa_kex_domains else self.client
+                response = client.get(url, headers=req_headers)
 
                 if response.status_code in NON_RETRYABLE_STATUS:
                     if response.status_code in (404, 410):
@@ -284,6 +301,19 @@ class BaseRequester:
                 logger.warning(f"HTTP 错误 [{attempt}/{self.max_retries}] {url}: {e}，{wait:.1f}s 后重试")
                 time.sleep(wait)
             except httpx.RequestError as e:
+                if self._is_bad_ecpoint(e):
+                    self._rsa_kex_domains.add(domain)
+                    logger.warning(
+                        f"检测到目标站 SSL 密钥交换异常（BAD_ECPOINT），"
+                        f"改用 RSA 密钥交换重试: {url}"
+                    )
+                    try:
+                        return self._get_with_rsa_kex(url, req_headers, forced_encoding)
+                    except (RequestBlocked, RequestNotFound):
+                        raise
+                    except Exception as fallback_error:
+                        e = fallback_error
+                        logger.warning(f"RSA 兼容模式仍失败: {url}: {fallback_error}")
                 last_exception = e
                 wait = attempt * 2.0
                 logger.warning(f"网络异常 [{attempt}/{self.max_retries}] {url}: {e}，{wait:.1f}s 后重试")
@@ -297,11 +327,71 @@ class BaseRequester:
         candidates = [ua for ua in USER_AGENTS if ua != self._ua] or USER_AGENTS
         self._ua = random.choice(candidates)
         self.client.headers["User-Agent"] = self._ua
+        if self._rsa_client is not None:
+            self._rsa_client.headers["User-Agent"] = self._ua
         self._warmed_domains.discard(domain)
         try:
             self.client.cookies.clear()
         except Exception:
             pass
+
+    # ------------------------------------------------------------------
+    # BAD_ECPOINT 兼容回退
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_bad_ecpoint(exc: BaseException) -> bool:
+        """识别 OpenSSL 3 对政务站坏 EC 公钥的严格校验错误"""
+        message = str(exc).upper()
+        return any(marker in message for marker in BAD_ECPOINT_MARKERS)
+
+    def _get_rsa_client(self) -> httpx.Client:
+        """惰性创建禁用 ECDHE、改用 RSA 密钥交换的兼容客户端"""
+        if self._rsa_client is not None:
+            return self._rsa_client
+        with self._rsa_client_lock:
+            if self._rsa_client is not None:
+                return self._rsa_client
+
+            context = ssl.create_default_context()
+            if self.verify_ssl:
+                try:
+                    import certifi
+                    context.load_verify_locations(certifi.where())
+                except Exception:
+                    pass
+            else:
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+            context.maximum_version = ssl.TLSVersion.TLSv1_2
+            context.set_ciphers(RSA_KEX_CIPHERS)
+
+            client_kwargs: Dict[str, Any] = {
+                "timeout": httpx.Timeout(self.timeout, connect=min(10.0, self.timeout)),
+                "verify": context,
+                "follow_redirects": True,
+                "headers": {**BASE_HEADERS, "User-Agent": self._ua},
+                "limits": httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            }
+            if self.proxy:
+                client_kwargs["proxy"] = self.proxy
+            self._rsa_client = httpx.Client(**client_kwargs)
+            return self._rsa_client
+
+    def _get_with_rsa_kex(
+        self,
+        url: str,
+        headers: Optional[Dict[str, str]],
+        forced_encoding: Optional[str],
+    ) -> str:
+        response = self._get_rsa_client().get(url, headers=headers)
+        if response.status_code in NON_RETRYABLE_STATUS:
+            if response.status_code in (404, 410):
+                raise RequestNotFound(
+                    f"页面不存在 [{response.status_code}]: {url} —— 该数据源的 URL 可能已失效，请更新规则"
+                )
+            raise RequestBlocked(f"请求被拒绝 [{response.status_code}]: {url}")
+        response.raise_for_status()
+        return self._decode(response.content, response, forced_encoding)
 
     def get_json(
         self,
@@ -348,6 +438,11 @@ class BaseRequester:
             self.client.close()
         except Exception:
             pass
+        if self._rsa_client is not None:
+            try:
+                self._rsa_client.close()
+            except Exception:
+                pass
 
     def __enter__(self):
         return self
